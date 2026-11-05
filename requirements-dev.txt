@@ -1,0 +1,5 @@
+# Include all production packages automatically
+-r requirements.txt
+
+# Development-only tools
+ruff>=0.17.0

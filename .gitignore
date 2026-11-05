@@ -1,0 +1,6 @@
+# Ignore Python bytecode files
+scripts/__pycache__/
+
+# Ignore vscode workspace settings
+.vscode/
+SonicOS_Changes.code-workspace

@@ -1,0 +1,23 @@
+# Sequence of commands to execute
+# These execute in order as they
+# appear from the top > down
+commands = [
+    "configure terminal",
+    "diag advanced firewall",
+    "no ftp-bounce-attack-protection",
+    "commit"
+]
+
+# List of firewall targets
+# Each unique FW needs the same
+# header `[[firewalls]]` to ensure
+# it is correctly parsed in python
+[[firewalls]]
+ip = "192.168.99.1"
+username = "admin"
+password = "YourPassword Here"
+
+[[firewalls]]
+ip = "192.168.99.2"
+username = "admin"
+password = "YourPasswordHere"
