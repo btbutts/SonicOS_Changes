@@ -68,6 +68,9 @@ PREEMPT_PROMPT_PATTERN = re.compile(r"preempt|editing", re.IGNORECASE)
 # Async notice when another admin takes the config lock from us
 SESSION_PREEMPTED_PATTERN = re.compile(r"session preempted by (\S+) via .* from (\S+)")
 
+# Error an HA standby unit returns when entering a config context
+HA_STANDBY_PATTERN = re.compile(r"Error: HA standby", re.IGNORECASE)
+
 # Commands that enter config mode and may trigger a preemption prompt
 CONFIGURE_COMMANDS = frozenset({"conf", "configure", "configure terminal"})
 
@@ -113,6 +116,17 @@ class FirewallPreemptError(SonicWallError):
         self,
         message="Another user has configuration mode! "
         "Pass '--preempt yes' to assume config mode.",
+    ):
+        super().__init__(message)
+
+
+class FirewallInactiveMemberError(SonicWallError):
+    """Raised when the firewall we establish our session with
+    is in an inactive (standby HA unit) state"""
+
+    def __init__(
+        self,
+        message="Cannot configure an inactive FW (HA Standby Unit)! "
     ):
         super().__init__(message)
 
@@ -590,6 +604,17 @@ def run_commands(channel, monitor, commands, ctx):
         if preempt_prompt:
             handle_preempt_prompt(channel, monitor, cmd, ctx)
             continue
+        if HA_STANDBY_PATTERN.search(response):
+            ctx.record(
+                format_command_result(
+                    ctx.ip,
+                    f"'{cmd}'",
+                    "Exiting because FW is in standby mode",
+                    ctx.desc_width,
+                    response_style=ERROR_STYLE,
+                )
+            )
+            raise FirewallInactiveMemberError()
         response = strip_command_echo(response, cmd)
         ctx.record(format_command_result(ctx.ip, f"'{cmd}'", response, ctx.desc_width))
         if eof:
