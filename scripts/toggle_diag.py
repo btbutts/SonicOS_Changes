@@ -15,11 +15,14 @@ import concurrent.futures
 import os
 import re
 import sys
+import textwrap
 import time
 from functools import partial
 from pathlib import Path
 
 import paramiko
+from rich.console import Console
+from rich.text import Text
 
 MIN_PYTHON_VERSION = (3, 11)
 
@@ -47,10 +50,14 @@ PROMPT_PATTERN = re.compile(r"[>#]\s*$")
 # shell channel even after SSH authentication already succeeded.
 PASSWORD_PROMPT_PATTERN = re.compile(r"password:\s*$", re.IGNORECASE)
 
-# Upper bound on 'exit' commands sent while logging out. Every config
-# context entered needs its own 'exit', plus one final 'exit' to log
-# out; the cap prevents looping forever if a FW never closes its side.
+# Upper bound on 'exit' commands sent while logging out
 MAX_EXIT_ATTEMPTS = 10
+
+# TrueColor hex styles for the CLI output
+IP_STYLE = "#a8abe8"
+LABEL_STYLE = "bold #99ff9f"
+ERROR_STYLE = "#9b4c38"
+
 
 # Define exceptions for error handling
 class SonicWallError(Exception):
@@ -73,9 +80,6 @@ class PromptTimeoutError(SonicWallError):
     """Raised when the CLI prompt does not return within the timeout."""
 
 
-# Exceptions we expect while talking to a firewall over SSH.
-# Caught as a group inside update_sonicwall so one bad target
-# does not abort the entire run.
 EXPECTED_ERRORS = (
     SonicWallError,
     paramiko.SSHException,
@@ -113,11 +117,11 @@ def parse_args(argv=None):
         "-T",
         "--timeout",
         type=int,
-        default=10,
+        default=60,
         metavar="SECONDS",
         help=(
             "How long to wait for the firewall's CLI prompt after each "
-            "command before giving up on that firewall (default: 10)"
+            "command before giving up on that firewall (default: 60)"
         ),
     )
     args = parser.parse_args(argv)
@@ -179,7 +183,7 @@ def load_config(config_path):
 
 def _decode_chunks(chunks):
     """Decode the accumulated byte chunks from the channel into text."""
-    return b"".join(chunks).decode("utf-8", errors="ignore")
+    return b"".join(chunks).decode("utf-8", errors="ignore").replace("\r\n", "\n")
 
 
 def read_response(channel, timeout, password=None):
@@ -231,6 +235,52 @@ def read_response(channel, timeout, password=None):
     )
 
 
+def strip_command_echo(response, command):
+    """Remove the firewall's terminal echo of the sent command.
+
+    SonicOS echoes each command back before its actual output, so the
+    first received line duplicates what we sent; drop it when present.
+    """
+    lines = response.strip().splitlines()
+    if lines and lines[0].strip() == command:
+        del lines[0]
+    return "\n".join(lines)
+
+
+def format_log_prefix(ip):
+    """Return the styled '[ip]' Text that starts every log line."""
+    return Text(f"[{ip}]", style=IP_STYLE)
+
+
+def format_command_result(ip, sent_desc, response, desc_width):
+    """Format one sent command and the firewall's response for the log.
+
+    `sent_desc` is the quoted command text (e.g. "'commit'" or
+    "'exit' (2/10)"), padded to `desc_width` so every '-> Response:'
+    label starts in the same column. A single-line response stays on
+    the same line; each line of a multi-line response is indented to
+    line up with the 'R' of 'Response:'.
+    """
+    line = Text.assemble(
+        format_log_prefix(ip),
+        " ",
+        ("Sent:", LABEL_STYLE),
+        f" {sent_desc.ljust(desc_width)} -> ",
+        ("Response:", LABEL_STYLE),
+    )
+    response = response.strip()
+    if not response:
+        line.append(" (no output)")
+    elif "\n" in response:
+        indent = " " * (
+            len(f"[{ip}]") + 1 + len("Sent:") + 1 + desc_width + len(" -> ")
+        )
+        line.append("\n" + textwrap.indent(response, indent))
+    else:
+        line.append(f" {response}")
+    return line
+
+
 def update_sonicwall(fw, commands, timeout):
     """Apply the config-file commands to one firewall target."""
 
@@ -239,7 +289,15 @@ def update_sonicwall(fw, commands, timeout):
     password = fw["password"]
 
     log = []
-    log.append(f"[{ip}] Starting deployment...")
+    log.append(Text.assemble(format_log_prefix(ip), " Starting deployment..."))
+
+    # Pad the quoted command descriptions so every '-> Response:' label
+    # starts in the same column, based on the longest command (or the
+    # longest possible 'exit' descriptor, if that is longer).
+    desc_width = max(
+        max((len(f"'{cmd}'") for cmd in commands), default=0),
+        len(f"'exit' ({MAX_EXIT_ATTEMPTS}/{MAX_EXIT_ATTEMPTS})"),
+    )
 
     ssh = paramiko.SSHClient()
     try:
@@ -266,7 +324,9 @@ def update_sonicwall(fw, commands, timeout):
             raise FirewallConnectionError(
                 "The firewall closed the session before reaching a CLI prompt."
             )
-        log.append(f"[{ip}] Logged in; CLI prompt detected.")
+        log.append(
+            Text.assemble(format_log_prefix(ip), " Logged in; CLI prompt detected.")
+        )
 
         # Execute each configuration command sequentially. Each command
         # is only 'done' once the CLI prompt returns, which keeps the
@@ -274,7 +334,8 @@ def update_sonicwall(fw, commands, timeout):
         for cmd in commands:
             channel.send(cmd.encode("utf-8") + b"\n")
             response, eof = read_response(channel, timeout, password=password)
-            log.append(f"[{ip}] Sent: '{cmd}' -> Response:\n{response.strip()}")
+            response = strip_command_echo(response, cmd)
+            log.append(format_command_result(ip, f"'{cmd}'", response, desc_width))
             if eof:
                 raise FirewallCommandError(
                     f"The firewall closed the session while running '{cmd}'."
@@ -288,36 +349,58 @@ def update_sonicwall(fw, commands, timeout):
             try:
                 response, eof = read_response(channel, timeout, password=password)
             except PromptTimeoutError as exc:
-                log.append(f"[{ip}] WARNING: {exc!s}")
+                log.append(
+                    Text.assemble(format_log_prefix(ip), f" WARNING: {exc!s}")
+                )
                 break
+            response = strip_command_echo(response, "exit")
             log.append(
-                f"[{ip}] Sent: 'exit' ({attempt}/{MAX_EXIT_ATTEMPTS}) "
-                f"-> Response:\n{response.strip()}"
+                format_command_result(
+                    ip,
+                    f"'exit' ({attempt}/{MAX_EXIT_ATTEMPTS})",
+                    response,
+                    desc_width,
+                )
             )
             if eof:
-                log.append(f"[{ip}] Session closed by the firewall; logged out.")
+                log.append(
+                    Text.assemble(
+                        format_log_prefix(ip),
+                        " Session closed by the firewall; logged out.",
+                    )
+                )
                 break
         else:
             log.append(
-                f"[{ip}] WARNING: Sent {MAX_EXIT_ATTEMPTS} 'exit' commands "
-                "but the firewall never closed the session."
+                Text.assemble(
+                    format_log_prefix(ip),
+                    f" WARNING: Sent {MAX_EXIT_ATTEMPTS} "
+                    "'exit' commands but the firewall never closed the session.",
+                )
             )
 
     except EXPECTED_ERRORS as exc:
-        log.append(f"[{ip}] ERROR: {exc!s}")
+        log.append(
+            Text.assemble(
+                format_log_prefix(ip), " ", ("ERROR:", ERROR_STYLE), f" {exc!s}"
+            )
+        )
     finally:
         ssh.close()
 
-    return "\n".join(log)
+    return Text("\n").join(log)
 
 def main():
     """Main function to execute updates on the configured firewalls in parallel."""
     args = parse_args()
+    console = Console()
+    error_console = Console(stderr=True)
 
     try:
         commands, firewalls = load_config(args.config)
     except ConfigError as exc:
-        raise SystemExit(f"ERROR: {exc!s}") from exc
+        error_console.print(Text.assemble(("ERROR:", ERROR_STYLE), f" {exc!s}"))
+        raise SystemExit(1) from exc
 
     workers = (
         args.parallel_workers
@@ -332,8 +415,8 @@ def main():
         results = executor.map(run, firewalls)
 
         for result in results:
-            print(result)
-            print("-" * 60)
+            console.print(result)
+            console.print("-" * 60)
 
 if __name__ == "__main__":
     main()
