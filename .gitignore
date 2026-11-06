@@ -7,3 +7,6 @@ SonicOS_Changes.code-workspace
 
 # Ignore local run files
 scripts/results.txt
+
+# Ignore MacOS system files
+.DS_Store
