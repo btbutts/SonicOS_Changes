@@ -4,3 +4,6 @@ scripts/__pycache__/
 # Ignore vscode workspace settings
 .vscode/
 SonicOS_Changes.code-workspace
+
+# Ignore local run files
+scripts/results.txt
